@@ -1,0 +1,146 @@
+package com.levent.acildurum.ui.view
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.util.Log
+import android.view.SurfaceView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.levent.acildurum.databinding.ActivityVideoCallBinding
+import io.agora.rtc2.*
+import io.agora.rtc2.video.VideoCanvas
+
+class VideoCallActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityVideoCallBinding
+    private var rtcEngine: RtcEngine? = null
+
+    private val APP_ID = "d36082d627cc4cc6b73a9f3ecd3d7b5f"
+    private var channelName = "test"
+    private val TOKEN: String? = null
+
+    private var isMicMuted = false
+
+    private val mRtcEventHandler = object : IRtcEngineEventHandler() {
+        // Uzak kullanıcı bağlandığında tetiklenir
+        override fun onUserJoined(uid: Int, elapsed: Int) {
+            runOnUiThread {
+                // BURASI ÇOK ÖNEMLİ: Karşı tarafın görüntüsünü bağla
+                setupRemoteVideo(uid)
+            }
+        }
+
+        override fun onUserOffline(uid: Int, reason: Int) {
+            runOnUiThread {
+                binding.remoteVideoViewContainer.removeAllViews()
+                Toast.makeText(this@VideoCallActivity, "Görüşme sonlandı.", Toast.LENGTH_SHORT).show()
+                finish()
+            }
+        }
+
+        // Hata ayıklama için ekledik
+        override fun onError(err: Int) {
+            Log.e("Agora", "Hata Kodu: $err")
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityVideoCallBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        channelName = intent.getStringExtra("channelName") ?: "test"
+
+        askPermissions()
+        setupButtons()
+    }
+
+    private fun setupButtons() {
+        binding.btnMic.setOnClickListener { toggleMic() }
+        binding.btnSwitchCamera.setOnClickListener { rtcEngine?.switchCamera() }
+        binding.callHangUpButton.setOnClickListener { finish() }
+    }
+
+    private fun askPermissions() {
+        val permissions = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+        if (ContextCompat.checkSelfPermission(this, permissions[0]) != PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, permissions[1]) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, permissions, 1000)
+        } else {
+            initAgoraEngine()
+        }
+    }
+
+    private fun initAgoraEngine() {
+        try {
+            val config = RtcEngineConfig()
+            config.mContext = applicationContext
+            config.mAppId = APP_ID
+            config.mEventHandler = mRtcEventHandler
+            rtcEngine = RtcEngine.create(config)
+
+            rtcEngine?.enableVideo()
+            setupLocalVideo() // Kendi görüntün
+            joinChannel()     // Kanala giriş ve yayın başlatma
+        } catch (e: Exception) {
+            Log.e("Agora", "Hata: ${e.message}")
+        }
+    }
+
+    private fun setupLocalVideo() {
+        val surfaceView = SurfaceView(baseContext)
+        // Kendi küçük görüntünün her zaman en üstte durmasını sağlar
+        surfaceView.setZOrderMediaOverlay(true)
+        binding.localVideoViewContainer.removeAllViews()
+        binding.localVideoViewContainer.addView(surfaceView)
+
+        rtcEngine?.setupLocalVideo(VideoCanvas(surfaceView, VideoCanvas.RENDER_MODE_HIDDEN, 0))
+        rtcEngine?.startPreview()
+    }
+
+    private fun setupRemoteVideo(uid: Int) {
+        // Karşı tarafın görüntüsü (Büyük ekran)
+        val surfaceView = SurfaceView(baseContext)
+        // Uzak görüntü arka planda kalmalı
+        surfaceView.setZOrderMediaOverlay(false)
+
+        binding.remoteVideoViewContainer.removeAllViews()
+        binding.remoteVideoViewContainer.addView(surfaceView)
+
+        rtcEngine?.setupRemoteVideo(VideoCanvas(surfaceView, VideoCanvas.RENDER_MODE_HIDDEN, uid))
+    }
+
+    private fun joinChannel() {
+        val options = ChannelMediaOptions()
+
+        // WhatsApp tarzı birebir görüşme için COMMUNICATION modu
+        options.channelProfile = Constants.CHANNEL_PROFILE_COMMUNICATION
+        options.clientRoleType = Constants.CLIENT_ROLE_BROADCASTER
+
+        // KRİTİK DÜZELTME: Kamerayı ve mikrofonu ağa (network) gönder
+        options.publishCameraTrack = true
+        options.publishMicrophoneTrack = true
+
+        // Karşı tarafın verilerini otomatik al
+        options.autoSubscribeAudio = true
+        options.autoSubscribeVideo = true
+
+        rtcEngine?.joinChannel(TOKEN, channelName, 0, options)
+    }
+
+    private fun toggleMic() {
+        isMicMuted = !isMicMuted
+        rtcEngine?.muteLocalAudioStream(isMicMuted)
+        binding.btnMic.setImageResource(if (isMicMuted) android.R.drawable.ic_lock_silent_mode else android.R.drawable.ic_btn_speak_now)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        rtcEngine?.stopPreview()
+        rtcEngine?.leaveChannel()
+        RtcEngine.destroy()
+    }
+}

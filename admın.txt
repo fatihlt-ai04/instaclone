@@ -1,0 +1,341 @@
+package com.levent.acildurum.ui.view
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.util.Log
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.core.view.GravityCompat
+import androidx.lifecycle.lifecycleScope
+import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.LocationServices
+import com.levent.acildurum.R
+import com.levent.acildurum.data.model.Notification
+import com.levent.acildurum.data.model.UserProfile
+import com.levent.acildurum.data.supabase.SupabaseClientProvider
+import com.levent.acildurum.databinding.ActivityAdminBinding
+import com.levent.acildurum.ui.activity.ActiveHelpRequestsActivity
+import com.levent.acildurum.ui.activity.ChatListActivity
+import com.levent.acildurum.ui.activity.OperationSummaryActivity
+import io.github.jan.supabase.annotations.SupabaseExperimental
+import io.github.jan.supabase.auth.auth
+import io.github.jan.supabase.postgrest.postgrest
+import io.github.jan.supabase.realtime.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.osmdroid.config.Configuration
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.overlay.Marker
+
+class AdminActivity : AppCompatActivity() {
+    private lateinit var binding: ActivityAdminBinding
+    private val client = SupabaseClientProvider.client
+    private lateinit var fusedLocationClient: FusedLocationProviderClient
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        Configuration.getInstance().load(this, getSharedPreferences("osmdroid", MODE_PRIVATE))
+        binding = ActivityAdminBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
+
+        setupMapPreview()
+        setupAdminNavigation()
+        setupBottomNavigation()
+        setupHeaderInfo()
+        startGlobalMonitoring()
+        startAdminStatusListener()
+        getLastKnownLocation()
+
+        binding.btnMenu?.setOnClickListener { binding.drawerLayout.openDrawer(GravityCompat.START) }
+        binding.btnBack.setOnClickListener { finish() }
+
+        // --- ANA PANEL BUTONLARI ---
+        binding.btnOperationReports.setOnClickListener {
+            startActivity(Intent(this, OperationSummaryActivity::class.java))
+        }
+        binding.btnGoRescue.setOnClickListener {
+            startActivity(Intent(this, RescueActivity::class.java))
+        }
+        binding.btnGoMessages?.setOnClickListener {
+            startActivity(Intent(this, ChatListActivity::class.java))
+        }
+        binding.btnGoLogistics.setOnClickListener {
+            val intent = Intent(this, NeedsActivity::class.java)
+            intent.putExtra("MODE", "ADMIN_LOGISTICS")
+            startActivity(intent)
+        }
+    }
+
+    private fun refreshAdminData() {
+        loadAllTaskStatuses()
+    }
+
+    private fun updateMapMarkersWithStatus(tasks: List<Notification>) {
+        // Görev durumlarına göre haritada ek görselleştirme yapılabilir
+    }
+
+    // --- ALT MENÜ TIKLAMA AYARLARI (DÜZELTİLDİ) ---
+    private fun setupBottomNavigation() {
+        binding.adminBottomNav.setOnItemSelectedListener { item ->
+            when (item.itemId) {
+                R.id.nav_admin_dashboard -> {
+                    refreshAdminData()
+                    true
+                }
+                R.id.nav_admin_requests -> {
+                    val intent = Intent(this, NeedsActivity::class.java)
+                    intent.putExtra("MODE", "ADMIN_LOGISTICS")
+                    startActivity(intent)
+                    true
+                }
+                R.id.nav_admin_settings -> {
+                    startActivity(Intent(this, AdminProfileActivity::class.java))
+                    true
+                }
+                R.id.nav_operation_reports -> {
+                    // Yanlışlıkla Chat'e yönlenen kısım düzeltildi
+                    startActivity(Intent(this, OperationSummaryActivity::class.java))
+                    true
+                }
+                R.id.nav_admin_messages -> {
+                    startActivity(Intent(this, ChatListActivity::class.java))
+                    true
+                }
+                R.id.nav_admin_map -> {
+                    getLastKnownLocation()
+                    true
+                }
+                R.id.nav_admin_users -> {
+                    startActivity(Intent(this, AllUsersActivity::class.java))
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    @OptIn(SupabaseExperimental::class)
+    private fun startAdminStatusListener() {
+        lifecycleScope.launch {
+            try {
+                client.realtime.connect()
+                val channel = client.realtime.channel("admin_sync")
+
+                channel.postgresChangeFlow<PostgresAction.Update>(schema = "public") {
+                    table = "notifications"
+                }.onEach { action ->
+                    val updatedTask = action.decodeRecord<Notification>()
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@AdminActivity, "Görev: ${updatedTask.status}", Toast.LENGTH_SHORT).show()
+                        refreshAdminData()
+                    }
+                }.launchIn(lifecycleScope)
+                channel.subscribe()
+            } catch (e: Exception) { Log.e("AdminRealtime", "Hata: ${e.message}") }
+        }
+    }
+
+    private fun assignTaskToVolunteer(volunteerId: String, lat: Double, lon: Double) {
+        lifecycleScope.launch {
+            try {
+                val notification = Notification(
+                    id = java.util.UUID.randomUUID().toString(),
+                    user_id = volunteerId,
+                    title = "ACİL GÖREV ATANDI",
+                    message = "Yakınınızda acil bir durum var.",
+                    is_read = false,
+                    enkazLat = lat,
+                    enkazLong = lon,
+                    status = "beklemede"
+                )
+                client.postgrest["notifications"].insert(notification)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@AdminActivity, "Görev emri iletildi!", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) { Log.e("ASSIGN_TASK", "Hata: ${e.message}") }
+        }
+    }
+
+    private fun loadAllTaskStatuses() {
+        lifecycleScope.launch {
+            try {
+                val allTasks = client.postgrest["notifications"].select().decodeList<Notification>()
+                withContext(Dispatchers.Main) { updateMapMarkersWithStatus(allTasks) }
+            } catch (e: Exception) { Log.e("AdminData", "Hata", e) }
+        }
+    }
+
+    // --- HARİTA VE İZLEME (GÜNCELLENDİ: ÖĞRENCİLER EKLENDİ) ---
+    private fun updateMapMarkers(users: List<UserProfile>) {
+        binding.mapView.overlays.clear()
+        users.forEach { user ->
+            if (user.enlem == null || user.boylam == null) return@forEach
+
+            val marker = Marker(binding.mapView)
+            marker.position = GeoPoint(user.enlem, user.boylam)
+            marker.title = user.ad_soyad
+
+            if (user.durum == "yardim_bekliyor") {
+                // ENKAZ ALTINDAKİLER: Kırmızı ikon için Android'in dur simgesini kullanalım
+                marker.icon = androidx.core.content.ContextCompat.getDrawable(this, android.R.drawable.ic_delete)
+                marker.snippet = "YARDIM BEKLİYOR"
+                marker.setOnMarkerClickListener { m, _ ->
+                    showAssignmentDialog(user.id ?: "", m.position.latitude, m.position.longitude, user.ad_soyad ?: "Kullanıcı")
+                    true
+                }
+            } else {
+                // AKTİF ÖĞRENCİLER: Mavi hedef ikonu
+                marker.icon = androidx.core.content.ContextCompat.getDrawable(this, android.R.drawable.ic_menu_mylocation)
+                marker.snippet = "AKTİF ÖĞRENCİ"
+            }
+            binding.mapView.overlays.add(marker)
+        }
+        binding.mapView.invalidate()
+    }
+    private fun showAssignmentDialog(userId: String, lat: Double, lon: Double, name: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Görevlendirme")
+            .setMessage("$name için görev emri gönderilsin mi?")
+            .setPositiveButton("GÖREVLENDİR") { _, _ -> assignTaskToVolunteer(userId, lat, lon) }
+            .setNegativeButton("İPTAL", null).show()
+    }
+
+    @OptIn(SupabaseExperimental::class)
+    private fun startGlobalMonitoring() {
+        client.postgrest["profiles"]
+            .selectAsFlow(UserProfile::id)
+            .onEach { allUsers ->
+                val enkazCount = allUsers.count { it.durum == "yardim_bekliyor" }
+                val guvendeCount = allUsers.count { it.durum == "gūvende" }
+
+                // İHTİYAÇ kısmını Aktif Öğrenci sayısına bağladık
+                val aktifOgrenciCount = allUsers.count { it.enlem != null && it.durum != "yardim_bekliyor" }
+
+                withContext(Dispatchers.Main) {
+                    binding.tvAlertCount?.text = enkazCount.toString()
+                    binding.tvSafeCount?.text = guvendeCount.toString()
+                    binding.tvUserCount?.text = aktifOgrenciCount.toString() // İHTİYAÇ -> Aktif Öğrenci
+                    updateMapMarkers(allUsers)
+                }
+            }.launchIn(lifecycleScope)
+    }
+
+    private fun setupHeaderInfo() {
+        val currentUser = client.auth.currentUserOrNull() ?: return
+        val headerView = binding.navView.getHeaderView(0)
+        lifecycleScope.launch {
+            try {
+                val profile = client.postgrest["profiles"].select { filter { eq("id", currentUser.id) } }.decodeSingle<UserProfile>()
+                withContext(Dispatchers.Main) {
+                    headerView.findViewById<TextView>(R.id.tvAdminName).text = profile.ad_soyad
+                    headerView.findViewById<TextView>(R.id.tvAdminEmail).text = currentUser.email
+                }
+            } catch (e: Exception) { Log.e("Admin", "Header Hatası", e) }
+        }
+    }
+
+    private fun getLastKnownLocation() {
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
+                loc?.let {
+                    binding.mapView.controller.setCenter(GeoPoint(it.latitude, it.longitude))
+                    updateLiveLocation(it.latitude, it.longitude)
+                }
+            }
+        }
+    }
+
+    private fun updateLiveLocation(lat: Double, lon: Double) {
+        val userId = client.auth.currentUserOrNull()?.id ?: return
+        lifecycleScope.launch {
+            try {
+                client.postgrest["profiles"].update({ set("enlem", lat); set("boylam", lon) }) { filter { eq("id", userId) } }
+            } catch (e: Exception) { Log.e("AdminLoc", "Hata", e) }
+        }
+    }
+
+    private fun setupMapPreview() {
+        binding.mapView.setMultiTouchControls(true)
+        binding.mapView.controller.setZoom(15.0)
+    }
+
+    private fun setupAdminNavigation() {
+
+        binding.navView.setNavigationItemSelectedListener { menuItem ->
+
+            when (menuItem.itemId) {
+                R.id.nav_operation_reports -> {
+                    startActivity(Intent(this, OperationSummaryActivity::class.java))
+                }
+                R.id.nav_rescue_operations -> startActivity(Intent(this, RescueActivity::class.java))
+
+                R.id.nav_active_requests -> startActivity(Intent(this, ActiveHelpRequestsActivity::class.java))
+
+                R.id.nav_admin_profile -> startActivity(Intent(this, AdminProfileActivity::class.java))
+
+                R.id.nav_admin_users -> startActivity(Intent(this, AllUsersActivity::class.java))
+
+                R.id.nav_supply_logistics -> {
+
+                    val intent = Intent(this, com.levent.acildurum.ui.view.NeedsActivity::class.java)
+
+                    intent.putExtra("MODE", "ADMIN_LOGISTICS")
+
+                    startActivity(intent)
+
+                }
+
+                R.id.nav_admin_messages -> startActivity(Intent(this, ChatListActivity::class.java))
+
+                R.id.nav_logout -> {
+
+                    lifecycleScope.launch {
+
+                        client.auth.signOut()
+
+                        val intent = Intent(this@AdminActivity, LoginActivity::class.java)
+
+                        intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+
+                        startActivity(intent)
+
+                        finish()
+
+                    }
+
+                }
+
+            }
+
+            binding.drawerLayout.closeDrawer(GravityCompat.START)
+
+            true
+
+        }
+
+    }
+
+    private fun logout() {
+        lifecycleScope.launch {
+            client.auth.signOut()
+            val intent = Intent(this@AdminActivity, LoginActivity::class.java)
+            intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+            startActivity(intent)
+            finish()
+        }
+    }
+
+    override fun onResume() { super.onResume(); binding.mapView.onResume() }
+    override fun onPause() { super.onPause(); binding.mapView.onPause() }
+}

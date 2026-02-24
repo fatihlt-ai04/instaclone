@@ -1,0 +1,444 @@
+package com.levent.scanly
+
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.net.Uri
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.lifecycleScope
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.levent.scanly.model.ScanlyDocument
+import kotlinx.coroutines.launch
+import java.io.File
+import java.io.FileOutputStream
+
+data class MenuOption(val title: String, val icon: ImageVector, val color: Color)
+
+class MainActivity : ComponentActivity() {
+
+    private val documentsState = mutableStateOf<List<ScanlyDocument>>(emptyList())
+    private val selectedUris = mutableStateListOf<Uri>()
+    private var isEditMode by mutableStateOf(false)
+    private var currentTab by mutableStateOf(0)
+
+    private lateinit var documentScannerLauncher: ActivityResultLauncher<IntentSenderRequest>
+    private lateinit var textOcrScannerLauncher: ActivityResultLauncher<IntentSenderRequest>
+
+    private val pdfPickerLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        uri?.let {
+            selectedUris.clear()
+            selectedUris.add(it)
+            isEditMode = true
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        loadDocuments()
+
+        documentScannerLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            if (result.resultCode == RESULT_OK) {
+                val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
+                selectedUris.clear()
+                scanResult?.pages?.forEach { selectedUris.add(it.imageUri) }
+                isEditMode = true
+            }
+        }
+
+        textOcrScannerLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            if (result.resultCode == RESULT_OK) {
+                val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
+                scanResult?.pages?.firstOrNull()?.let { page ->
+                    recognizeTextFromUri(page.imageUri)
+                }
+            }
+        }
+
+        setContent {
+            MaterialTheme {
+                if (isEditMode) {
+                    EditScreen(
+                        uris = selectedUris,
+                        onCancel = { isEditMode = false },
+                        onUpload = { format, customName ->
+                            uploadProcess(selectedUris, format, customName)
+                            isEditMode = false
+                        }
+                    )
+                } else {
+                    MainContainer(
+                        currentTab = currentTab,
+                        onTabChange = { currentTab = it },
+                        documents = documentsState.value,
+                        onScanClick = { startScanningFlow(isOcr = false) },
+                        onTextScanClick = { startScanningFlow(isOcr = true) },
+                        onQrClick = { startQrScanner() },
+                        onFilePickerClick = { pdfPickerLauncher.launch("application/pdf") },
+                        onDeleteDoc = { deleteDocument(it) }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startScanningFlow(isOcr: Boolean) {
+        val options = GmsDocumentScannerOptions.Builder()
+            .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+            .setGalleryImportAllowed(true)
+            .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
+            .build()
+
+        GmsDocumentScanning.getClient(options)
+            .getStartScanIntent(this)
+            .addOnSuccessListener { intentSender ->
+                val launcher = if (isOcr) textOcrScannerLauncher else documentScannerLauncher
+                launcher.launch(IntentSenderRequest.Builder(intentSender).build())
+            }
+            .addOnFailureListener {
+                Toast.makeText(this, "Tarayıcı başlatılamadı", Toast.LENGTH_SHORT).show()
+            }
+    }
+
+    private fun recognizeTextFromUri(uri: Uri) {
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        try {
+            val image = InputImage.fromFilePath(this, uri)
+            recognizer.process(image)
+                .addOnSuccessListener { visionText ->
+                    if (visionText.text.isNotBlank()) {
+                        createA4ImageFromText(visionText.text)
+                    } else {
+                        Toast.makeText(this, "Metin bulunamadı!", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .addOnFailureListener { e ->
+                    Toast.makeText(this, "Tarama hatası: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+        } catch (e: Exception) { e.printStackTrace() }
+    }
+
+    private fun createA4ImageFromText(text: String) {
+        val bitmap = Bitmap.createBitmap(1240, 1754, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(android.graphics.Color.WHITE)
+        val paint = Paint().apply {
+            color = android.graphics.Color.BLACK
+            textSize = 28f
+            isAntiAlias = true
+        }
+        val margin = 80f
+        var yPos = 120f
+        text.split("\n").forEach { line ->
+            canvas.drawText(line, margin, yPos, paint)
+            yPos += paint.descent() - paint.ascent() + 10f
+        }
+        val tempFile = File(cacheDir, "scanly_text_${System.currentTimeMillis()}.png")
+        FileOutputStream(tempFile).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        selectedUris.clear()
+        selectedUris.add(Uri.fromFile(tempFile))
+        isEditMode = true
+    }
+
+    private fun startQrScanner() {
+        val options = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(
+                Barcode.FORMAT_QR_CODE,
+                Barcode.FORMAT_EAN_13, // Su şişesi barkodu için kritik
+                Barcode.FORMAT_CODE_128,
+                Barcode.FORMAT_CODE_39,
+                Barcode.FORMAT_UPC_A
+            )
+            .enableAutoZoom()
+            .build()
+
+        val scanner = GmsBarcodeScanning.getClient(this, options)
+        scanner.startScan()
+            .addOnSuccessListener { barcode ->
+                val rawValue = barcode.rawValue
+                if (rawValue != null) {
+                    Toast.makeText(this, "Kod: $rawValue", Toast.LENGTH_LONG).show()
+                    if (rawValue.startsWith("http")) {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rawValue)))
+                    }
+                }
+            }
+            .addOnFailureListener { e ->
+                Toast.makeText(this, "Tarama hatası: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+    }
+
+    private fun loadDocuments() {
+        lifecycleScope.launch { documentsState.value = UploadManager.fetchDocuments() }
+    }
+
+    private fun uploadProcess(uris: List<Uri>, format: String, customName: String) {
+        lifecycleScope.launch {
+            uris.forEachIndexed { index, uri ->
+                val finalName = if (uris.size > 1) "${customName}_${index + 1}" else customName
+                UploadManager.uploadFile(this@MainActivity, uri, format, finalName)
+            }
+            loadDocuments()
+        }
+    }
+
+    private fun deleteDocument(doc: ScanlyDocument) {
+        lifecycleScope.launch { if (UploadManager.deleteDocument(doc)) loadDocuments() }
+    }
+}
+
+// --- UI COMPONENTLERİ ---
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EditScreen(uris: List<Uri>, onCancel: () -> Unit, onUpload: (String, String) -> Unit) {
+    var selectedFormat by remember { mutableStateOf("PDF") }
+    var fileName by remember { mutableStateOf("Scanly_Belge") }
+    val formats = listOf("PDF", "JPG", "PNG")
+
+    BackHandler { onCancel() }
+
+    Column(
+        modifier = Modifier.fillMaxSize().background(Color(0xFFF5F5F5)).padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text("Belgeyi Düzenle", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(20.dp))
+        OutlinedTextField(
+            value = fileName,
+            onValueChange = { fileName = it },
+            label = { Text("Dosya Adı") },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        )
+        Spacer(Modifier.height(24.dp))
+        Text("Çıktı Formatı Seçin:", fontWeight = FontWeight.SemiBold)
+        Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+            formats.forEach { format ->
+                FilterChip(
+                    selected = selectedFormat == format,
+                    onClick = { selectedFormat = format },
+                    label = { Text(format) }
+                )
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.InsertDriveFile, null, tint = Color(0xFF6750A4))
+                Spacer(Modifier.width(12.dp))
+                Text("$fileName.${selectedFormat.lowercase()}", fontWeight = FontWeight.Bold)
+            }
+        }
+        Spacer(Modifier.weight(1f))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f)) { Text("Vazgeç") }
+            Button(
+                onClick = { onUpload(selectedFormat, fileName) },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6750A4))
+            ) { Text("Yükle") }
+        }
+    }
+}
+
+@Composable
+fun MainContainer(
+    currentTab: Int,
+    onTabChange: (Int) -> Unit,
+    documents: List<ScanlyDocument>,
+    onScanClick: () -> Unit,
+    onQrClick: () -> Unit,
+    onFilePickerClick: () -> Unit,
+    onTextScanClick: () -> Unit,
+    onDeleteDoc: (ScanlyDocument) -> Unit
+) {
+    Scaffold(
+        bottomBar = {
+            NavigationBar(containerColor = Color.White) {
+                NavigationBarItem(selected = currentTab == 0, onClick = { onTabChange(0) }, icon = { Icon(Icons.Default.Home, null) }, label = { Text("Ana Sayfa") })
+                NavigationBarItem(selected = currentTab == 1, onClick = { onTabChange(1) }, icon = { Icon(Icons.Default.Folder, null) }, label = { Text("Belgelerim") })
+                NavigationBarItem(selected = currentTab == 2, onClick = { onTabChange(2) }, icon = { Icon(Icons.Default.Person, null) }, label = { Text("Hesap") })
+            }
+        }
+    ) { padding ->
+        Box(modifier = Modifier.padding(padding)) {
+            when (currentTab) {
+                0 -> DashboardScreen(documents, onScanClick, onQrClick, onFilePickerClick, onTextScanClick, onDeleteDoc)
+                1 -> MyDocumentsScreen(documents, onDeleteDoc)
+                2 -> ProfileScreen()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MyDocumentsScreen(documents: List<ScanlyDocument>, onDeleteDoc: (ScanlyDocument) -> Unit) {
+    var selectedTabIndex by remember { mutableIntStateOf(0) }
+    val tabTitles = listOf("Hepsi", "PDF", "JPG", "PNG")
+    val context = LocalContext.current
+    Column(modifier = Modifier.fillMaxSize().background(Color(0xFFF8F9FA))) {
+        Text("Belgelerim", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(16.dp), fontWeight = FontWeight.Bold)
+        TabRow(selectedTabIndex = selectedTabIndex, containerColor = Color.White) {
+            tabTitles.forEachIndexed { index, title ->
+                Tab(selected = selectedTabIndex == index, onClick = { selectedTabIndex = index }, text = { Text(title) })
+            }
+        }
+        val filteredDocs = documents.filter { if (selectedTabIndex == 0) true else it.file_type.uppercase() == tabTitles[selectedTabIndex] }
+        LazyColumn(modifier = Modifier.fillMaxSize()) {
+            items(items = filteredDocs, key = { it.id ?: it.file_url }) { doc ->
+                val dismissState = rememberSwipeToDismissBoxState(
+                    confirmValueChange = { if (it == SwipeToDismissBoxValue.StartToEnd) { onDeleteDoc(doc); true } else false }
+                )
+                SwipeToDismissBox(
+                    state = dismissState,
+                    enableDismissFromEndToStart = false,
+                    backgroundContent = {
+                        Box(Modifier.fillMaxSize().background(Color.Red).padding(start = 20.dp), contentAlignment = Alignment.CenterStart) {
+                            Icon(Icons.Default.Delete, null, tint = Color.White)
+                        }
+                    }
+                ) {
+                    RecentFileCard(doc.file_name, "${doc.file_size} - ${doc.created_at?.take(10)}") {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(doc.file_url)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ProfileScreen() {
+    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Icon(Icons.Default.AccountCircle, null, Modifier.size(100.dp), tint = Color.Gray)
+        Text("Fatih Levent", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        Text("fatihlevent@supabase.com", color = Color.Gray)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DashboardScreen(
+    documents: List<ScanlyDocument>,
+    onScanClick: () -> Unit,
+    onQrClick: () -> Unit,
+    onFilePickerClick: () -> Unit,
+    onTextScanClick: () -> Unit,
+    onDeleteDoc: (ScanlyDocument) -> Unit
+) {
+    val options = listOf(
+        MenuOption("Resimden PDF", Icons.Default.PictureAsPdf, Color(0xFFE3F2FD)),
+        MenuOption("Dosyalardan PDF", Icons.Default.FileOpen, Color(0xFFE8F5E9)),
+        MenuOption("Kameradan Tara", Icons.Default.CameraAlt, Color(0xFFF1F8E9)),
+        MenuOption("QR Kod Okuma", Icons.Default.QrCodeScanner, Color(0xFFFFF8E1)),
+        MenuOption("Metin Tarama", Icons.Default.TextSnippet, Color(0xFFF3E5F5)),
+        MenuOption("Kimlik Tarama", Icons.Default.Badge, Color(0xFFEFEBE9))
+    )
+    LazyColumn(modifier = Modifier.fillMaxSize().background(Color(0xFFF8F9FA))) {
+        item {
+            TopAppBar(
+                title = { Text("Scanly", color = Color.White, fontWeight = FontWeight.Bold) },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF1976D2))
+            )
+        }
+        item { Text("Hızlı İşlemler", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, modifier = Modifier.padding(16.dp)) }
+        item {
+            Box(modifier = Modifier.height(430.dp).padding(horizontal = 16.dp)) {
+                LazyVerticalGrid(columns = GridCells.Fixed(2), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp), userScrollEnabled = false) {
+                    items(options) { option ->
+                        MenuCard(option) {
+                            when (option.title) {
+                                "Metin Tarama" -> onTextScanClick()
+                                "QR Kod Okuma" -> onQrClick()
+                                "Dosyalardan PDF" -> onFilePickerClick()
+                                else -> onScanClick()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item { Text("Son Belgeler", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.padding(16.dp)) }
+        items(items = documents.take(5)) { doc ->
+            val context = LocalContext.current
+            RecentFileCard(doc.file_name, doc.file_size ?: "") {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(doc.file_url)))
+            }
+        }
+    }
+}
+
+@Composable
+fun MenuCard(option: MenuOption, onClick: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth().height(130.dp).clickable { onClick() },
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = option.color),
+        elevation = CardDefaults.cardElevation(4.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(option.icon, null, tint = Color(0xFF424242), modifier = Modifier.size(45.dp))
+            Spacer(Modifier.height(10.dp))
+            Text(option.title, fontWeight = FontWeight.Bold, color = Color.Black)
+        }
+    }
+}
+
+@Composable
+fun RecentFileCard(fileName: String, details: String, onClick: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).clickable { onClick() },
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        elevation = CardDefaults.cardElevation(2.dp),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.Description, null, tint = Color.Red, modifier = Modifier.size(40.dp))
+            Spacer(Modifier.width(16.dp))
+            Column {
+                Text(fileName, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text(details, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+            }
+            Spacer(Modifier.weight(1f))
+            Icon(Icons.Default.OpenInNew, null, tint = Color.Gray)
+        }
+    }
+}

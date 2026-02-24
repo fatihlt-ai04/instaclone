@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <title>Yokla Pro - Hoca Paneli</title>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.25/jspdf.plugin.autotable.min.js"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
+    <style>
+        :root { --p: #2563eb; --s: #10b981; --d: #ef4444; --bg: #f8fafc; --sidebar: #0f172a; }
+        body { font-family: 'Inter', sans-serif; margin: 0; display: flex; height: 100vh; background: var(--bg); color: #1e293b; }
+        .sidebar { width: 280px; background: var(--sidebar); color: white; display: flex; flex-direction: column; padding: 20px 0; }
+        .logo { font-size: 24px; font-weight: 800; text-align: center; padding-bottom: 30px; color: var(--p); }
+        .nav-item { padding: 15px 25px; cursor: pointer; display: flex; align-items: center; gap: 12px; transition: 0.2s; opacity: 0.7; }
+        .nav-item:hover, .nav-item.active { background: #1e293b; opacity: 1; border-left: 4px solid var(--p); }
+        .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+        .header { background: white; padding: 15px 30px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #e2e8f0; }
+        .view { padding: 30px; display: none; overflow-y: auto; height: 100%; }
+        .view.active { display: block; }
+        .card { background: white; border-radius: 12px; padding: 25px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); margin-bottom: 25px; }
+        .timer-circle { width: 70px; height: 70px; border-radius: 50%; border: 5px solid #e2e8f0; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 24px; color: var(--p); margin: 15px auto; }
+        table { width: 100%; border-collapse: collapse; margin-top: 15px; }
+        th, td { padding: 12px; text-align: left; border-bottom: 1px solid #e2e8f0; }
+        input, select, button { width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #cbd5e1; margin-bottom: 10px; font-size: 14px; box-sizing: border-box; }
+        button { background: var(--p); color: white; border: none; font-weight: 600; cursor: pointer; transition: 0.3s; }
+        button:hover { opacity: 0.8; }
+        .btn-d { background: var(--d); }
+        .btn-s { background: var(--s); }
+        #auth-gate { position: fixed; inset: 0; background: var(--bg); z-index: 2000; display: flex; align-items: center; justify-content: center; }
+        .hidden { display: none !important; }
+        .student-photo { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; }
+        .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    </style>
+</head>
+<body>
+
+<div id="auth-gate">
+    <div class="card" style="width: 400px; text-align: center;">
+        <h2 id="auth-title">Hoca Girişi</h2>
+        <div id="login-form">
+            <input type="email" id="email" placeholder="E-posta">
+            <input type="password" id="pass" placeholder="Şifre">
+            <button onclick="handleLogin()">Giriş Yap</button>
+            <button class="btn-s" style="margin-top:10px" onclick="toggleAuth(true)">Kayıt Ol</button>
+        </div>
+        <div id="register-form" class="hidden">
+            <input type="text" id="reg-name" placeholder="Ad Soyad">
+            <input type="email" id="reg-email" placeholder="E-posta">
+            <input type="password" id="reg-pass" placeholder="Şifre">
+            <button onclick="handleRegister()">Kayıt Ol</button>
+            <button style="margin-top:10px" onclick="toggleAuth(false)">Girişe Dön</button>
+        </div>
+    </div>
+</div>
+
+<div class="sidebar">
+    <div class="logo">YOKLA PRO+</div>
+    <div class="nav-item active" onclick="nav('dash')">🎯 Canlı Yoklama</div>
+    <div class="nav-item" onclick="nav('manage-courses')">📚 Ders Yönetimi</div>
+    <div class="nav-item" onclick="nav('reports')">📊 Raporlar & PDF</div>
+    <div class="nav-item" onclick="nav('announcement')">📢 Duyuru Panosu</div>
+    <div class="nav-item" onclick="logout()" style="margin-top:auto; color:var(--d)">🚪 Çıkış</div>
+</div>
+
+<div class="main">
+    <div class="header">
+        <h2 id="v-title">Canlı Yoklama</h2>
+        <div id="user-info">Yükleniyor...</div>
+    </div>
+
+    <div id="dash" class="view active">
+        <div class="grid-2">
+            <div class="card">
+                <h3>Ders Ayarları</h3>
+                <label>Sınıf Seviyesi</label>
+                <select id="f-class" onchange="loadDersler()">
+                    <option value="1">1. Sınıf</option>
+                    <option value="2">2. Sınıf</option>
+                    <option value="3">3. Sınıf</option>
+                    <option value="4">4. Sınıf</option>
+                </select>
+                <label>Ders Seçin</label>
+                <select id="f-course"><option>Önce Sınıf Seçin</option></select>
+                <div style="display:flex; gap:10px; margin-top:10px;">
+                    <button id="btn-start" onclick="startAttendance()">BAŞLAT</button>
+                    <button id="btn-finish" class="btn-d hidden" onclick="stopAttendance()">BİTİR</button>
+                </div>
+                <div id="timer-box" class="hidden"><div id="countdown" class="timer-circle">20</div></div>
+            </div>
+            <div class="card" style="text-align:center">
+                <div id="qrcode" style="display: inline-block; padding: 10px; background: white; border: 1px solid #ddd;"></div>
+                <p id="geo-status" style="font-size:12px; color:var(--s); margin-top:10px;">📍 GPS Doğrulaması Aktif (50m)</p>
+            </div>
+        </div>
+        <div class="card">
+            <h3>Gelen Öğrenciler (<span id="present-count">0</span>)</h3>
+            <table id="live-table">
+                <thead><tr><th>Foto</th><th>İsim</th><th>Numara</th><th>Saat</th></tr></thead>
+                <tbody id="live-body"></tbody>
+            </table>
+        </div>
+    </div>
+
+    <div id="reports" class="view">
+        <div class="card">
+            <h3>Resmi Yoklama Çizelgesi</h3>
+            <div style="display:flex; gap:10px; margin-bottom:20px;">
+                <button class="btn-s" onclick="exportPDF()">📥 PDF OLARAK İNDİR</button>
+                <button style="background:#64748b" onclick="loadReport()">🔄 LİSTEYİ YENİLE</button>
+            </div>
+            <table id="report-table">
+                <thead><tr><th>Öğrenci</th><th>No</th><th>Ders</th><th>Tarih</th></tr></thead>
+                <tbody id="report-body"></tbody>
+            </table>
+        </div>
+    </div>
+
+    <div id="manage-courses" class="view">
+        <div class="grid-2">
+            <div class="card">
+                <h3>Yeni Ders Ekle</h3>
+                <input type="text" id="new-course-name" placeholder="Ders Adı">
+                <select id="new-course-level">
+                    <option value="1">1. Sınıf</option>
+                    <option value="2">2. Sınıf</option>
+                    <option value="3">3. Sınıf</option>
+                    <option value="4">4. Sınıf</option>
+                </select>
+                <button class="btn-s" onclick="addNewCourse()">KAYDET</button>
+            </div>
+            <div class="card">
+                <h3>Mevcut Dersler</h3>
+                <div id="course-list-body">Yükleniyor...</div>
+            </div>
+        </div>
+    </div>
+
+    <div id="announcement" class="view">
+        <div class="card">
+            <h3>Öğrenci Ekranına Duyuru</h3>
+            <textarea id="ann-text" style="width:100%; height:100px; padding:10px;" placeholder="Mesajınız..."></textarea>
+            <button onclick="sendAnnouncement()" style="margin-top:10px">📢 YAYINLA</button>
+        </div>
+    </div>
+</div>
+
+<script>
+    // --- BAĞLANTI AYARLARI ---
+    const SUPABASE_URL = "https://bpsmfhqkfgonxzuehmkr.supabase.co";
+    const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJwc21maHFrZmdvbnh6dWVobWtyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE1ODMyNjUsImV4cCI6MjA4NzE1OTI2NX0.Z6uJFIuPHM_VG5r3GP7cuKELzJq0qiupFf6Swz8VBeM";
+    const _sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+    let qrInterval, timerInterval, currentSec = 20;
+
+    window.onload = async () => {
+        const { data: { session } } = await _sb.auth.getSession();
+        if(session) {
+            document.getElementById('auth-gate').classList.add('hidden');
+            document.getElementById('user-info').innerText = "Hoş Geldiniz: " + session.user.email;
+            loadDersler();
+        }
+    };
+
+    // --- AUTH & NAV ---
+    function toggleAuth(reg) {
+        document.getElementById('login-form').classList.toggle('hidden', reg);
+        document.getElementById('register-form').classList.toggle('hidden', !reg);
+    }
+
+    async function handleLogin() {
+        const email = document.getElementById('email').value;
+        const password = document.getElementById('pass').value;
+        const { error } = await _sb.auth.signInWithPassword({ email, password });
+        if(!error) location.reload(); else alert("Giriş Hatası!");
+    }
+
+    async function handleRegister() {
+        const email = document.getElementById('reg-email').value;
+        const password = document.getElementById('reg-pass').value;
+        const name = document.getElementById('reg-name').value;
+        const { data, error } = await _sb.auth.signUp({ email, password });
+        if(!error) {
+            await _sb.from('teacher_profiles').insert([{ id: data.user.id, full_name: name }]);
+            alert("Kayıt Başarılı!");
+            toggleAuth(false);
+        } else alert(error.message);
+    }
+
+    function nav(id) {
+        document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+        document.getElementById(id).classList.add('active');
+        if(id === 'reports') loadReport();
+        if(id === 'manage-courses') loadCourseManagement();
+    }
+
+    // --- DERS YÖNETİMİ ---
+    async function loadDersler() {
+        const lvl = document.getElementById('f-class').value;
+        const { data } = await _sb.from('courses').select('*').eq('class_level', lvl);
+        document.getElementById('f-course').innerHTML = data.map(c => `<option value="${c.id}">${c.course_name}</option>`).join('');
+    }
+
+    async function loadCourseManagement() {
+        const { data } = await _sb.from('courses').select('*').order('class_level', { ascending: true });
+        document.getElementById('course-list-body').innerHTML = `<table>${data.map(c => `<tr><td>${c.course_name}</td><td>${c.class_level}. Sınıf</td></tr>`).join('')}</table>`;
+    }
+
+    // --- YOKLAMA BAŞLATMA ---
+    function startAttendance() {
+        if(!document.getElementById('f-course').value) return alert("Ders seçin!");
+        document.getElementById('btn-start').classList.add('hidden');
+        document.getElementById('btn-finish').classList.remove('hidden');
+        document.getElementById('timer-box').classList.remove('hidden');
+        generateQR();
+        qrInterval = setInterval(generateQR, 20000);
+        timerInterval = setInterval(() => {
+            currentSec--;
+            document.getElementById('countdown').innerText = currentSec;
+            if(currentSec <= 0) currentSec = 20;
+        }, 1000);
+        listenRealtime();
+    }
+
+    async function generateQR() {
+        const sid = crypto.randomUUID(); 
+        const cid = document.getElementById('f-course').value;
+        const exp = new Date(); exp.setSeconds(exp.getSeconds() + 30); 
+
+        const { error } = await _sb.from('attendance_sessions').insert([{ 
+            id: sid, course_id: cid, expires_at: exp.toISOString(), lat: 38.7508, lon: 41.5211 
+        }]);
+
+        if (!error) {
+            document.getElementById("qrcode").innerHTML = "";
+            new QRCode(document.getElementById("qrcode"), { text: sid, width: 220, height: 220 });
+        }
+    }
+
+    // --- GERÇEK ZAMANLI LİSTE ---
+    function listenRealtime() {
+        _sb.channel('live-attendance')
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'attendance_records' }, async (payload) => {
+            const { data: std } = await _sb.from('users').select('*').eq('id', payload.new.student_id).single();
+            if (std) {
+                const row = `<tr>
+                    <td><img src="https://ui-avatars.com/api/?name=${std.full_name}" class="student-photo"></td>
+                    <td>${std.full_name}</td>
+                    <td>${std.student_number || '-'}</td>
+                    <td>${new Date().toLocaleTimeString()}</td>
+                </tr>`;
+                document.getElementById('live-body').insertAdjacentHTML('afterbegin', row);
+                const countElem = document.getElementById('present-count');
+                countElem.innerText = parseInt(countElem.innerText) + 1;
+            }
+        }).subscribe();
+    }
+
+    // --- RAPORLAMA (DÜZELTİLDİ) ---
+    async function loadReport() {
+        // En kritik düzeltme: student_no yerine student_number kullanıldı
+        const { data, error } = await _sb.from('attendance_records').select(`
+            created_at,
+            users (full_name, student_number),
+            attendance_sessions (
+                courses (course_name)
+            )
+        `);
+
+        if (error) {
+            console.error("Rapor hatası:", error.message);
+            return;
+        }
+
+        const reportBody = document.getElementById('report-body');
+        let htmlRows = "";
+        
+        data.forEach(r => {
+            const studentName = r.users ? r.users.full_name : 'Bilinmiyor';
+            const studentNo = r.users ? r.users.student_number : '-'; //
+            const courseName = (r.attendance_sessions && r.attendance_sessions.courses) ? r.attendance_sessions.courses.course_name : '-';
+            const dateStr = new Date(r.created_at).toLocaleDateString('tr-TR');
+
+            htmlRows += `<tr>
+                <td>${studentName}</td>
+                <td>${studentNo}</td>
+                <td>${courseName}</td>
+                <td>${dateStr}</td>
+            </tr>`;
+        });
+        
+        reportBody.innerHTML = htmlRows;
+    }
+
+    function exportPDF() {
+        const { jsPDF } = window.jspdf;
+        const doc = new jsPDF();
+        doc.text("Yokla Pro - Resmi Katilim Cizelgesi", 14, 15);
+        doc.autoTable({ html: '#report-table', headStyles: { fillColor: [37, 99, 235] }, startY: 20 });
+        doc.save(`Yoklama_Raporu_${new Date().toLocaleDateString()}.pdf`);
+    }
+
+    function stopAttendance() { location.reload(); }
+    async function logout() { await _sb.auth.signOut(); location.reload(); }
+</script>
+</body>
+</html>

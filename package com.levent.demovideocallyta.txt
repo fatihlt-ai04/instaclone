@@ -1,0 +1,86 @@
+package com.levent.demovideocallyt
+
+import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
+import androidx.appcompat.app.AppCompatActivity
+// View Binding sınıfınızı projenizin paket adı altında import ettiğinizden emin olun.
+import com.levent.demovideocallyt.databinding.ActivityMainBinding
+import com.zegocloud.uikit.service.defines.ZegoUIKitUser
+import java.util.Collections
+
+class MainActivity : AppCompatActivity() {
+
+    // View Binding nesnesini lateinit olarak tanımlıyoruz
+    private lateinit var binding: ActivityMainBinding
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // View Binding'i şişirme (inflate) ve içeriği ayarlama
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        // LoginActivity'den gelen kullanıcı ID'sini al ve göster
+        val userId = intent.getStringExtra("name")
+        binding.txtHello.text = "Hello $userId"
+
+        // EditText'teki değişiklikleri dinlemek için TextWatcher kullanıyoruz
+        binding.edtTargetID.addTextChangedListener(object : TextWatcher {
+
+            // Bu metotlar zorunludur ancak boş bırakılabilir
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+
+            override fun afterTextChanged(s: Editable?) {
+
+                // Metin değiştikten sonra hedef ID'yi alıyoruz
+                val targetUserId = s.toString()
+
+                // Hedef ID'yi arama düğmelerine iletiyoruz
+                getReadyVideoCall(targetUserId)
+                getReadyAudioCall(targetUserId)
+            }
+        })
+    }
+
+    /**
+     * Görüntülü Arama Davet Düğmesini (video_call) yapılandırır.
+     * @param targetUserId Arama yapılacak kişinin ID'si.
+     */
+    private fun getReadyVideoCall(targetUserId: String) {
+
+        binding.videoCall.setIsVideoCall(true)
+        binding.videoCall.setResourceID("zego_uikit_call") // ZEGOCLOUD Resource ID'si
+
+        if (targetUserId.isNotEmpty()) {
+            binding.videoCall.setInvitees(Collections.singletonList(
+                ZegoUIKitUser(
+                    targetUserId,
+                    targetUserId // Kullanıcı Adı
+                )
+            ))
+        } else {
+            // Hedef ID boşsa davet düğmesini devre dışı bırakabilirsiniz
+            binding.videoCall.setInvitees(emptyList())
+        }
+    }
+
+    /**
+     * Sesli Arama Davet Düğmesini (audio_call) yapılandırır.
+     * @param targetUserId Arama yapılacak kişinin ID'si.
+     */
+    private fun getReadyAudioCall(targetUserId: String) {
+
+        binding.audioCall.setIsVideoCall(false) // Sesli arama olarak ayarla
+        binding.audioCall.setResourceID("zego_uikit_call")
+
+        if (targetUserId.isNotEmpty()) {
+            binding.audioCall.setInvitees(Collections.singletonList(
+                ZegoUIKitUser(targetUserId, targetUserId)
+            ))
+        } else {
+            binding.audioCall.setInvitees(emptyList())
+        }
+    }
+}

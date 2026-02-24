@@ -1,0 +1,550 @@
+
+package com.levent.scanly
+
+import android.content.Intent
+import android.graphics.*
+import android.net.Uri
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.repeatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.lifecycle.lifecycleScope
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.levent.scanly.model.ScanlyDocument
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.File
+import java.io.FileOutputStream
+import java.util.*
+
+data class MenuOption(val title: String, val icon: ImageVector, val color: Color)
+
+class MainActivity : ComponentActivity() {
+
+    private val documentsState = mutableStateOf<List<ScanlyDocument>>(emptyList())
+    private val selectedUris = mutableStateListOf<Uri>()
+    private var isEditMode by mutableStateOf(false)
+    private var currentTab by mutableStateOf(0)
+
+    // QR Sonucu State
+    private var qrResult by mutableStateOf<String?>(null)
+
+    private lateinit var speechRecognizer: SpeechRecognizer
+    private lateinit var documentScannerLauncher: ActivityResultLauncher<IntentSenderRequest>
+    private lateinit var textOcrScannerLauncher: ActivityResultLauncher<IntentSenderRequest>
+    private lateinit var multiImagePickerLauncher: ActivityResultLauncher<PickVisualMediaRequest>
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // Android 12+ Splash API desteği
+        val splashScreen = installSplashScreen()
+
+        loadDocuments()
+        initSpeechRecognizer()
+
+        // 1. Gelişmiş Belge Tarama ve PDF Düzenleme
+        documentScannerLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            if (result.resultCode == RESULT_OK) {
+                val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
+                selectedUris.clear()
+                scanResult?.pages?.forEach { selectedUris.add(it.imageUri) }
+                scanResult?.pdf?.let { selectedUris.add(it.uri) }
+                isEditMode = true
+            }
+        }
+
+        // 2. Akıllı İsimlendirme Destekli OCR
+        textOcrScannerLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            if (result.resultCode == RESULT_OK) {
+                val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
+                scanResult?.pages?.firstOrNull()?.let { recognizeTextWithSmartNaming(it.imageUri) }
+            }
+        }
+
+        // 3. Çoklu Resim Seçici
+        multiImagePickerLauncher = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+            if (uris.isNotEmpty()) startScanningFlow(false)
+        }
+
+        setContent {
+            // Kapak ekranı durumu burada kontrol edilir
+            var showSplash by remember { mutableStateOf(true) }
+
+            MaterialTheme {
+                if (showSplash) {
+                    // Hareketli kapak ekranını göster
+                    AnimatedSplashScreen(onAnimationFinished = {
+                        showSplash = false // Animasyon bitince ana uygulamaya geç
+                    })
+                } else {
+                    // 1. QR KOD SONUÇ DİYALOĞU
+                    qrResult?.let { result ->
+                        AlertDialog(
+                            onDismissRequest = { qrResult = null },
+                            title = { Text("Kod Algılandı", fontWeight = FontWeight.Bold) },
+                            text = { Text(result) },
+                            confirmButton = {
+                                Button(onClick = {
+                                    if (result.startsWith("http")) {
+                                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(result)))
+                                    }
+                                    qrResult = null
+                                }) { Text(if (result.startsWith("http")) "Bağlantıyı Aç" else "Tamam") }
+                            },
+                            dismissButton = { TextButton(onClick = { qrResult = null }) { Text("Kapat") } }
+                        )
+                    }
+
+                    if (isEditMode) {
+                        EditScreen(
+                            uris = selectedUris,
+                            onCancel = { isEditMode = false },
+                            onUpload = { format, customName, quality ->
+                                uploadProcess(selectedUris, format, customName, quality)
+                                isEditMode = false
+                            }
+                        )
+                    } else {
+                        // Ana uygulama konteyneri
+                        MainContainer(
+                            currentTab = currentTab,
+                            onTabChange = { currentTab = it },
+                            documents = documentsState.value,
+                            onScanClick = { startScanningFlow(false) },
+                            onTextScanClick = { startScanningFlow(true) },
+                            onIdScanClick = { startIdScanningFlow() },
+                            onBookScanClick = { startBookScanningFlow() },
+                            onVoiceClick = { startVoiceCommand() },
+                            onQrClick = { startQrScanner() },
+                            onFilePickerClick = {
+                                multiImagePickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            },
+                            onDeleteDoc = { deleteDocument(it) },
+                            onShareDoc = { shareDocument(it) },
+                            onOpenDoc = { openDocument(it) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // --- TARAMA VE BARKOD FONKSİYONLARI ---
+    private fun startScanningFlow(isOcr: Boolean) {
+        val options = GmsDocumentScannerOptions.Builder()
+            .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+            .setGalleryImportAllowed(true)
+            .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG, GmsDocumentScannerOptions.RESULT_FORMAT_PDF)
+            .build()
+
+        GmsDocumentScanning.getClient(options).getStartScanIntent(this).addOnSuccessListener {
+            val target = if (isOcr) textOcrScannerLauncher else documentScannerLauncher
+            target.launch(IntentSenderRequest.Builder(it).build())
+        }
+    }
+
+    private fun startQrScanner() {
+        val options = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE, Barcode.FORMAT_EAN_13)
+            .build()
+        GmsBarcodeScanning.getClient(this, options).startScan().addOnSuccessListener { barcode ->
+            qrResult = barcode.rawValue
+        }
+    }
+
+    private fun startIdScanningFlow() {
+        val options = GmsDocumentScannerOptions.Builder()
+            .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+            .setPageLimit(2)
+            .build()
+        GmsDocumentScanning.getClient(options).getStartScanIntent(this).addOnSuccessListener {
+            documentScannerLauncher.launch(IntentSenderRequest.Builder(it).build())
+        }
+    }
+
+    private fun startBookScanningFlow() {
+        Toast.makeText(this, "Kitap modu: Kavisler otomatik düzeltilir.", Toast.LENGTH_SHORT).show()
+        startScanningFlow(false)
+    }
+
+    // --- AKILLI İSİMLENDİRME VE OCR ---
+    private fun recognizeTextWithSmartNaming(uri: Uri) {
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        try {
+            val image = InputImage.fromFilePath(this, uri)
+            recognizer.process(image).addOnSuccessListener { visionText ->
+                val firstLine = visionText.text.split("\n").firstOrNull()?.take(15) ?: "Scanly"
+                val suggestedName = "${firstLine}_${System.currentTimeMillis() % 1000}"
+                createA4ImageFromText(visionText.text, suggestedName)
+            }
+        } catch (e: Exception) { e.printStackTrace() }
+    }
+
+    private fun createA4ImageFromText(text: String, suggestedName: String) {
+        val bitmap = Bitmap.createBitmap(1240, 1754, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(android.graphics.Color.WHITE)
+        val paint = Paint().apply { color = android.graphics.Color.BLACK; textSize = 32f; isAntiAlias = true }
+        var yPos = 120f
+        text.split("\n").forEach { line -> canvas.drawText(line, 80f, yPos, paint); yPos += 50f }
+        val file = File(cacheDir, "$suggestedName.png")
+        FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        selectedUris.clear(); selectedUris.add(Uri.fromFile(file)); isEditMode = true
+    }
+
+    // --- SESLİ KOMUT ---
+    private fun initSpeechRecognizer() {
+        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        speechRecognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onResults(results: Bundle?) {
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                if (matches?.any { it.contains("çek", true) || it.contains("tara", true) } == true) {
+                    startScanningFlow(false)
+                }
+            }
+            override fun onReadyForSpeech(p0: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(p0: Float) {}
+            override fun onBufferReceived(p0: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(p0: Int) {}
+            override fun onPartialResults(p0: Bundle?) {}
+            override fun onEvent(p0: Int, p1: Bundle?) {}
+        })
+    }
+    @Composable
+    fun AnimatedSplashScreen(onAnimationFinished: () -> Unit) {
+        var startAnimation by remember { mutableStateOf(false) }
+
+        // Tarayıcı ikonunun büyüklüğü ve şeffaflığı için animasyon
+        val alphaAnim by animateFloatAsState(
+            targetValue = if (startAnimation) 1f else 0f,
+            animationSpec = tween(durationMillis = 1000)
+        )
+
+        val scaleAnim by animateFloatAsState(
+            targetValue = if (startAnimation) 1.2f else 0.8f,
+            animationSpec = repeatable(
+                iterations = Int.MAX_VALUE,
+                animation = reverseContinuousTween(800),
+                repeatMode = RepeatMode.Reverse
+            )
+        )
+
+        LaunchedEffect(key1 = true) {
+            startAnimation = true
+            delay(3000) // 3 saniye sonra ana sayfaya geç
+            onAnimationFinished()
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.White),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                // Gönderdiğin tarayıcı ikonu (İsmini ic_scanner_logo yapabilirsin)
+                Image(
+                    painter = painterResource(id = R.drawable.ic_scanner_logo),
+                    contentDescription = "Logo",
+                    modifier = Modifier
+                        .size(150.dp)
+                        .scale(scaleAnim)
+                        .alpha(alphaAnim)
+                )
+                Spacer(modifier = Modifier.height(40.dp))
+                Text(
+                    text = "PDF Scanly App",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = Color.Gray,
+                    fontWeight = FontWeight.Light
+                )
+            }
+        }
+    }
+
+    // Sürekli yumuşak hareket için yardımcı fonksiyon
+    fun reverseContinuousTween(duration: Int) = tween<Float>(durationMillis = duration, easing = LinearEasing)
+    private fun startVoiceCommand() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+        }
+        speechRecognizer.startListening(intent)
+        Toast.makeText(this, "'Çek' diyebilirsiniz...", Toast.LENGTH_SHORT).show()
+    }
+
+    // --- DOSYA İŞLEMLERİ ---
+    private fun uploadProcess(uris: List<Uri>, format: String, name: String, quality: Int) {
+        lifecycleScope.launch {
+            uris.forEachIndexed { index, uri ->
+                // UI'dan gelen format (PDF, JPG veya PNG) burada UploadManager'a iletilir
+                UploadManager.uploadFile(this@MainActivity, uri, format, "${name}_$index", quality)
+            }
+            loadDocuments()
+        }
+    }
+    private fun openDocument(doc: ScanlyDocument) {
+        try {
+            val intent = if (doc.file_url.startsWith("http")) Intent(Intent.ACTION_VIEW, Uri.parse(doc.file_url))
+            else {
+                val contentUri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", File(doc.file_url))
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(contentUri, if (doc.file_type.uppercase() == "PDF") "application/pdf" else "image/*")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+            startActivity(Intent.createChooser(intent, "Belgeyi Aç"))
+        } catch (e: Exception) { Toast.makeText(this, "Hata", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun shareDocument(doc: ScanlyDocument) {
+        val intent = Intent(Intent.ACTION_SEND).apply { putExtra(Intent.EXTRA_TEXT, doc.file_url); type = "text/plain" }
+        startActivity(Intent.createChooser(intent, "Paylaş"))
+    }
+
+    private fun loadDocuments() { lifecycleScope.launch { documentsState.value = UploadManager.fetchDocuments() } }
+
+    private fun deleteDocument(doc: ScanlyDocument) {
+        lifecycleScope.launch {
+            if (UploadManager.deleteDocument(doc)) {
+                loadDocuments()
+                Toast.makeText(this@MainActivity, "Başarıyla silindi", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+}
+
+// --- UI COMPONENTLERİ ---
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MyDocumentsScreen(
+    documents: List<ScanlyDocument>,
+    onDeleteDoc: (ScanlyDocument) -> Unit,
+    onShareDoc: (ScanlyDocument) -> Unit,
+    onOpenDoc: (ScanlyDocument) -> Unit
+) {
+    var selectedTabIndex by remember { mutableIntStateOf(0) }
+    Column(Modifier.fillMaxSize().background(Color(0xFFF8F9FA))) {
+        TabRow(selectedTabIndex = selectedTabIndex, containerColor = Color.White) {
+            listOf("Hepsi", "PDF", "JPG","PNG").forEachIndexed { i, t -> Tab(selectedTabIndex == i, { selectedTabIndex = i }, text = { Text(t) }) }
+        }
+        val filtered = if (selectedTabIndex == 0) documents else documents.filter { it.file_type.uppercase() == listOf("", "PDF", "JPG","PNG")[selectedTabIndex] }
+
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(items = filtered, key = { it.id ?: it.file_url }) { doc ->
+                // 2. YANA KAYDIRARAK SİLME (SwipeToDismiss)
+                val dismissState = rememberSwipeToDismissBoxState(
+                    confirmValueChange = {
+                        if (it == SwipeToDismissBoxValue.EndToStart) {
+                            onDeleteDoc(doc)
+                            true
+                        } else false
+                    }
+                )
+
+                SwipeToDismissBox(
+                    state = dismissState,
+                    enableDismissFromStartToEnd = false,
+                    backgroundContent = {
+                        val color = if (dismissState.dismissDirection == SwipeToDismissBoxValue.EndToStart) Color.Red else Color.Transparent
+                        Box(Modifier.fillMaxSize().background(color).padding(end = 20.dp), contentAlignment = Alignment.CenterEnd) {
+                            Icon(Icons.Default.Delete, "Sil", tint = Color.White)
+                        }
+                    }
+                ) {
+                    RecentFileCard(doc.file_name, doc.file_size ?: "", { onOpenDoc(doc) }, { onShareDoc(doc) })
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DashboardScreen(
+    documents: List<ScanlyDocument>,
+    onScanClick: () -> Unit,
+    onQrClick: () -> Unit,
+    onFilePickerClick: () -> Unit,
+    onTextScanClick: () -> Unit,
+    onIdScanClick: () -> Unit,
+    onBookScanClick: () -> Unit,
+    onVoiceClick: () -> Unit,
+    onDeleteDoc: (ScanlyDocument) -> Unit,
+    onShareDoc: (ScanlyDocument) -> Unit,
+    onOpenDoc: (ScanlyDocument) -> Unit
+) {
+    val options = listOf(
+        MenuOption("Resimden PDF", Icons.Default.PictureAsPdf, Color(0xFFE3F2FD)),
+        MenuOption("Kitap Tarama", Icons.Default.AutoStories, Color(0xFFE8F5E9)),
+        MenuOption("Kameradan Tara", Icons.Default.CameraAlt, Color(0xFFF1F8E9)),
+        MenuOption("QR Kod Okuma", Icons.Default.QrCodeScanner, Color(0xFFFFF8E1)),
+        MenuOption("Metin Tarama", Icons.Default.TextSnippet, Color(0xFFF3E5F5)),
+        MenuOption("Kimlik Tarama", Icons.Default.Badge, Color(0xFFEFEBE9))
+    )
+
+    LazyColumn(Modifier.fillMaxSize().background(Color(0xFFF8F9FA))) {
+        item {
+            TopAppBar(
+                title = { Text("Scanly Pro", fontWeight = FontWeight.Bold) },
+                actions = { IconButton(onClick = onVoiceClick) { Icon(Icons.Default.Mic, null, tint = Color(0xFF1976D2)) } }
+            )
+        }
+        item {
+            Box(Modifier.height(430.dp).padding(16.dp)) {
+                LazyVerticalGrid(columns = GridCells.Fixed(2), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    items(options) { opt ->
+                        MenuCard(opt) {
+                            when (opt.title) {
+                                "Resimden PDF" -> onFilePickerClick()
+                                "Metin Tarama" -> onTextScanClick()
+                                "Kimlik Tarama" -> onIdScanClick()
+                                "Kitap Tarama" -> onBookScanClick()
+                                "QR Kod Okuma" -> onQrClick()
+                                else -> onScanClick()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item { Text("Son Belgeler", fontWeight = FontWeight.Bold, modifier = Modifier.padding(16.dp)) }
+        items(documents.take(5)) { doc -> RecentFileCard(doc.file_name, doc.file_size ?: "", { onOpenDoc(doc) }, { onShareDoc(doc) }) }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun RecentFileCard(fileName: String, details: String, onClick: () -> Unit, onLongClick: () -> Unit) {
+    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).combinedClickable(onClick = onClick, onLongClick = onLongClick), colors = CardDefaults.cardColors(containerColor = Color.White), elevation = CardDefaults.cardElevation(2.dp)) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.Description, null, tint = Color.Red, modifier = Modifier.size(40.dp))
+            Spacer(Modifier.width(16.dp))
+            Column { Text(fileName, fontWeight = FontWeight.Bold, maxLines = 1); Text(details, style = MaterialTheme.typography.bodySmall, color = Color.Gray) }
+            Spacer(Modifier.weight(1f))
+            Icon(Icons.Default.Share, null, tint = Color.Gray, modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+@Composable fun MenuCard(opt: MenuOption, onClick: () -> Unit) {
+    Card(Modifier.fillMaxWidth().height(130.dp).clickable(onClick = onClick), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = opt.color)) {
+        Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
+            Icon(opt.icon, null, Modifier.size(40.dp)); Text(opt.title, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable fun MainContainer(currentTab: Int, onTabChange: (Int) -> Unit, documents: List<ScanlyDocument>, onScanClick: () -> Unit, onQrClick: () -> Unit, onFilePickerClick: () -> Unit, onTextScanClick: () -> Unit, onIdScanClick: () -> Unit, onBookScanClick: () -> Unit, onVoiceClick: () -> Unit, onDeleteDoc: (ScanlyDocument) -> Unit, onShareDoc: (ScanlyDocument) -> Unit, onOpenDoc: (ScanlyDocument) -> Unit) {
+    Scaffold(bottomBar = { NavigationBar(containerColor = Color.White) {
+        NavigationBarItem(currentTab == 0, { onTabChange(0) }, icon = { Icon(Icons.Default.Home, null) }, label = { Text("Ev") })
+        NavigationBarItem(currentTab == 1, { onTabChange(1) }, icon = { Icon(Icons.Default.Folder, null) }, label = { Text("Dosyalar") })
+        NavigationBarItem(currentTab == 2, { onTabChange(2) }, icon = { Icon(Icons.Default.Person, null) }, label = { Text("Hesap") })
+    }}) { p -> Box(Modifier.padding(p)) {
+        when(currentTab) {
+            0 -> DashboardScreen(documents, onScanClick, onQrClick, onFilePickerClick, onTextScanClick, onIdScanClick, onBookScanClick, onVoiceClick, onDeleteDoc, onShareDoc, onOpenDoc)
+            1 -> MyDocumentsScreen(documents, onDeleteDoc, onShareDoc, onOpenDoc)
+            2 -> ProfileScreen()
+        }
+    }}
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EditScreen(uris: List<Uri>, onCancel: () -> Unit, onUpload: (String, String, Int) -> Unit) {
+    var fileName by remember { mutableStateOf("Scanly_Belge") }
+    var selectedFormat by remember { mutableStateOf("PDF") } // Formatı tutan değişken
+    var quality by remember { mutableFloatStateOf(80f) }
+
+    Column(Modifier.fillMaxSize().background(Color(0xFFF5F5F5)).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("Dökümanı Kaydet", fontWeight = FontWeight.Bold, fontSize = 22.sp)
+        Spacer(Modifier.height(20.dp))
+
+        OutlinedTextField(fileName, { fileName = it }, label = { Text("Dosya Adı") }, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(24.dp))
+
+        // --- FORMAT SEÇİM ALANI ---
+        Text("Çıktı Formatı Seçin:", fontWeight = FontWeight.SemiBold)
+        Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+            listOf("PDF", "JPG", "PNG").forEach { format ->
+                FilterChip(
+                    selected = selectedFormat == format,
+                    onClick = { selectedFormat = format },
+                    label = { Text(format) },
+                    leadingIcon = if (selectedFormat == format) {
+                        { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                    } else null
+                )
+            }
+        }
+        // --------------------------
+
+        Spacer(Modifier.height(16.dp))
+        Text("Kalite / Sıkıştırma: %${quality.toInt()}")
+        Slider(quality, { quality = it }, valueRange = 10f..100f)
+
+        Spacer(Modifier.weight(1f))
+        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp)) {
+            OutlinedButton(onCancel, Modifier.weight(1f)) { Text("Vazgeç") }
+            // Kaydet butonuna basıldığında artık 'selectedFormat' gönderiliyor
+            Button({ onUpload(selectedFormat, fileName, quality.toInt()) }, Modifier.weight(1f)) { Text("Kaydet") }
+        }
+    }
+}
+
+@Composable fun ProfileScreen() {
+    Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
+        Icon(Icons.Default.AccountCircle, null, Modifier.size(100.dp), tint = Color.Gray)
+        Text("Fatih Levent", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+    }
+}

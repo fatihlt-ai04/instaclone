@@ -1,0 +1,5 @@
+<resources>
+    <color name="red">#FF0000</color> <color name="black">#FF000000</color>
+    <color name="blue">#3897F0</color>
+    <color name="gray_dark">#AAAAAA</color>
+</resources>

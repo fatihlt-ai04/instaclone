@@ -1,0 +1,53 @@
+package com.levent.demovideocallyt
+
+import android.content.Intent
+import android.os.Bundle
+import android.widget.Button
+import android.widget.EditText
+import androidx.appcompat.app.AppCompatActivity
+import com.zegocloud.uikit.prebuilt.call.ZegoUIKitPrebuiltCallService
+import com.zegocloud.uikit.prebuilt.call.invite.ZegoUIKitPrebuiltCallInvitationConfig
+// Gereksiz Java Reflection importları kaldırıldı:
+// import java.lang.invoke.MethodHandle
+// import java.lang.invoke.MethodHandles.constant
+
+
+class LoginActivity : AppCompatActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        setContentView(R.layout.activity_login)
+
+        val btnLoginNow = findViewById<Button>(R.id.btnLoginNow)
+        val edtLogin = findViewById<EditText>(R.id.edtLogin)
+
+        btnLoginNow.setOnClickListener {
+            if (edtLogin.text.toString().isNotEmpty()) {
+
+                val userId = edtLogin.text.toString()
+                val userName = userId // Zego için Kullanıcı Adı (User Name) genellikle ID ile aynı ayarlanır.
+                val callInvitationConfig = ZegoUIKitPrebuiltCallInvitationConfig()
+
+                // 1. Düzeltme: constant objesindeki değerleri doğru tiplere dönüştürerek kullanıyoruz.
+                // AppID Long olmalıdır, bu yüzden String'den dönüştürüyoruz.
+                val appId = constant.AppID.toLong()
+                val appSign = constant.AppSign
+
+                ZegoUIKitPrebuiltCallService.init(
+                    application,
+                    appId,          // ✅ Düzeltildi
+                    appSign,        // ✅ Düzeltildi
+                    userId,
+                    userName,
+                    callInvitationConfig
+                )
+
+                // 2. Kullanıcı ID'si ile MainActivity'ye geçiş
+                startActivity(Intent(this@LoginActivity, MainActivity::class.java).putExtra(
+                    "name",
+                    userId
+                ))
+            }
+        }
+    }
+}
